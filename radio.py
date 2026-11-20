@@ -39,6 +39,15 @@ AUDIO_DEVICE = None        # None = ALSA default; or e.g. "plughw:1,0" (see `apl
 SAMPLE_RATE = 24000        # audio rate out of rtl_fm
 LOG_FILE = os.path.expanduser("~/SDR1/rtl_fm.log")
 
+# Volume buttons (BCM GPIO numbers, not header pins)
+VOL_UP_PIN = 6             # header pin 31
+VOL_DOWN_PIN = 5           # header pin 29
+VOL_STEP = 5               # percent per press
+MIXER_CARD = None          # None = default ALSA card (matches aplay when AUDIO_DEVICE is None).
+                           # If you set AUDIO_DEVICE = "plughw:1,0", set this to 1.
+MIXER_CONTROL = "PCM"      # check yours with: amixer scontrols
+
+
 OLED_ADDRESS = 0x3C
 OLED_ROTATE = 0            # 2 = upside down
 FPS = 15
@@ -275,6 +284,24 @@ class Radio:
         self.last_chunk = None
         self.running = False
 
+# ----------------------------------------------------------------------------
+# VOLUME (ALSA mixer on the USB audio adapter)
+# ----------------------------------------------------------------------------
+def change_volume(sign):
+    """sign is "+" or "-". Never raises, so a mixer problem can't crash the radio."""
+    cmd = ["amixer", "-q"]
+    if MIXER_CARD is not None:
+        cmd += ["-c", str(MIXER_CARD)]
+    cmd += ["sset", MIXER_CONTROL, f"{VOL_STEP}%{sign}"]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, timeout=2)
+        if r.returncode != 0:
+            print("Volume change failed:", r.stderr.decode(errors="ignore").strip(),
+                  file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("Volume change failed:", e, file=sys.stderr)
+
 
 # ----------------------------------------------------------------------------
 # MAIN
@@ -295,6 +322,21 @@ def main():
         b.when_pressed = lambda i=idx: presses.put(i)
         buttons.append(b)
 
+    
+    # ---- NEW: volume buttons ----
+    vol_up = Button(VOL_UP_PIN, pull_up=True, bounce_time=0.05,
+                    hold_time=0.3, hold_repeat=True)
+    vol_down = Button(VOL_DOWN_PIN, pull_up=True, bounce_time=0.05,
+                      hold_time=0.3, hold_repeat=True)
+    vol_up.when_pressed = lambda: change_volume("+")
+    vol_up.when_held = lambda: change_volume("+")
+    vol_down.when_pressed = lambda: change_volume("-")
+    vol_down.when_held = lambda: change_volume("-")
+    buttons += [vol_up, vol_down]      # keep references so they aren't garbage collected
+    # ---- end volume buttons ----
+
+    
+    
     def shutdown(*_):
         raise KeyboardInterrupt
 
