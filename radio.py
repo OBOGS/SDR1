@@ -63,8 +63,8 @@ SAMPLE_RATE = 24000        # audio rate out of rtl_fm
 LOG_FILE = os.path.expanduser("~/SDR1/rtl_fm.log")
 
 # Volume buttons (BCM GPIO numbers, not header pins)
-VOL_UP_PIN = 6             # header pin 31
-VOL_DOWN_PIN = 5           # header pin 29
+VOL_UP_PIN = 5             # header pin 29
+VOL_DOWN_PIN = 6           # header pin 31
 VOL_STEP = 5               # percent per press
 MIXER_CARD = None          # None = default ALSA card (matches aplay when AUDIO_DEVICE is None).
                            # If you set AUDIO_DEVICE = "plughw:1,0", set this to 1.
