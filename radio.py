@@ -2,8 +2,10 @@
 """
 SDR1 - pocket scanner for Pi Zero + RTL-SDR Blog V4
 
-Press a button  -> tunes that station, audio out the speaker
-Press it again  -> stops (silence)
+Press a button  -> tunes its first station, audio out the speaker
+Press it again  -> next station on that button
+Press after the last one -> stops (silence)
+Volume buttons  -> change volume and show a level bar for a couple of seconds
 OLED shows: frequency, station name, an icon, and live audio bars.
 
 Pipeline:  rtl_fm  ->  this script (FFT for the bars)  ->  aplay
@@ -11,6 +13,7 @@ Pipeline:  rtl_fm  ->  this script (FFT for the bars)  ->  aplay
 
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -23,13 +26,33 @@ from PIL import Image, ImageDraw, ImageFont
 # ----------------------------------------------------------------------------
 # CONFIG - tweak these
 # ----------------------------------------------------------------------------
-STATIONS = [
-    # pin = BCM GPIO number (not header pin). mode: "am" for airband, "fm" for narrow FM.
-    dict(pin=17, mhz="128.250", name="Scott Tower",   mode="am", icon="tower"),
-    dict(pin=27, mhz="125.200", name="STL Approach",  mode="am", icon="plane"),
-    dict(pin=22, mhz="128.700", name="ATIS",          mode="am", icon="atis"),
-    dict(pin=23, mhz="160.500", name="Railroad",      mode="fm", icon="train"),
-    dict(pin=24, mhz="162.550", name="NOAA Weather",  mode="fm", icon="weather"),
+# One entry per button. pin = BCM GPIO number (not header pin).
+# idle = icon on the home screen. Each station is (MHz, name, mode, icon).
+# mode: "am" or "nfm". Pressing the button steps through the stations in order.
+BUTTONS = [
+    dict(pin=17, idle="tower", stations=[
+        ("128.250", "SCOTT TOWER",    "am",  "tower"),
+        ("133.150", "KC CENTER",      "am",  "radar"),
+        ("125.200", "SCOTT APPROACH", "am",  "landing"),
+    ]),
+    dict(pin=27, idle="plane", stations=[
+        ("132.125", "STL APPROACH",   "am",  "plane"),
+        ("118.500", "STL TOWER",      "am",  "arch"),
+        ("119.150", "STL DEPARTURE",  "am",  "takeoff"),
+    ]),
+    dict(pin=22, idle="atis", stations=[
+        ("128.700", "SCOTT ATIS",     "am",  "atis"),
+        ("125.025", "STL ATIS",       "am",  "speaker"),
+        ("256.700", "SCOTT UHF ATIS", "am",  "antenna"),
+    ]),
+    dict(pin=23, idle="train", stations=[
+        ("160.500", "TRRA DISPATCH",  "nfm", "headset"),
+        ("160.770", "A&S ROAD",       "nfm", "train"),
+        ("160.470", "UP DUPO YARD",   "nfm", "yard"),
+    ]),
+    dict(pin=24, idle="weather", stations=[
+        ("162.550", "NOAA WEATHER",   "nfm", "weather"),
+    ]),
 ]
 
 RTL_FM = "rtl_fm"          # full path if it isn't on PATH, e.g. /usr/local/bin/rtl_fm
@@ -46,6 +69,7 @@ VOL_STEP = 5               # percent per press
 MIXER_CARD = None          # None = default ALSA card (matches aplay when AUDIO_DEVICE is None).
                            # If you set AUDIO_DEVICE = "plughw:1,0", set this to 1.
 MIXER_CONTROL = "PCM"      # check yours with: amixer scontrols
+VOL_SHOW_SECS = 2.0        # how long the volume bar stays on screen
 
 
 OLED_ADDRESS = 0x3C
@@ -82,6 +106,7 @@ def load_font(name, size):
 FONT_BIG = load_font("DejaVuSansMono-Bold.ttf", 16)
 FONT_MED = load_font("DejaVuSans.ttf", 11)
 FONT_SMALL = load_font("DejaVuSans.ttf", 9)
+FONT_NAME_10 = load_font("DejaVuSans.ttf", 10)
 
 
 # ----------------------------------------------------------------------------
@@ -133,8 +158,74 @@ def icon_weather(d, ox, oy):
     d.polygon([(ox + x, oy + y) for x, y in bolt], fill=0, outline=1)
 
 
+def icon_radar(d, ox, oy):
+    d.ellipse((ox + 1, oy + 1, ox + 23, oy + 23), outline=1)
+    d.ellipse((ox + 7, oy + 7, ox + 17, oy + 17), outline=1)
+    d.line((ox + 12, oy + 12, ox + 20, oy + 4), fill=1, width=2)    # sweep
+    d.rectangle((ox + 5, oy + 14, ox + 6, oy + 15), fill=1)         # blip
+
+
+def icon_landing(d, ox, oy):
+    right = [(12, 0), (14, 3), (14, 9), (23, 15), (23, 17), (14, 14),
+             (14, 19), (18, 22), (18, 23), (12, 21)]
+    # same airplane, smaller and nose down, above a runway
+    d.polygon([(ox + 3 + x * 3 // 4, oy + 17 - y * 3 // 4) for x, y in _sym(right)], fill=1)
+    d.line((ox, oy + 21, ox + 23, oy + 21), fill=1)
+    for x in (1, 7, 13, 19):
+        d.line((ox + x, oy + 23, ox + x + 3, oy + 23), fill=1)
+
+
+def icon_arch(d, ox, oy):
+    d.arc((ox + 3, oy + 1, ox + 21, oy + 43), 180, 360, fill=1, width=3)
+    d.line((ox, oy + 23, ox + 23, oy + 23), fill=1)
+
+
+def icon_takeoff(d, ox, oy):
+    d.polygon([(ox + x, oy + y) for x, y in
+               [(1, 11), (4, 10), (7, 13), (12, 11), (6, 3), (9, 2), (17, 9),
+                (21, 7), (23, 9), (22, 11), (6, 18)]], fill=1)
+    d.line((ox, oy + 22, ox + 23, oy + 22), fill=1)
+
+
+def icon_speaker(d, ox, oy):
+    d.rectangle((ox + 1, oy + 8, ox + 5, oy + 16), fill=1)
+    d.polygon([(ox + 5, oy + 8), (ox + 12, oy + 2), (ox + 12, oy + 22), (ox + 5, oy + 16)], fill=1)
+    d.arc((ox + 8, oy + 7, ox + 18, oy + 17), 300, 60, fill=1)
+    d.arc((ox + 6, oy + 3, ox + 22, oy + 21), 305, 55, fill=1)
+
+
+def icon_antenna(d, ox, oy):
+    d.line((ox + 12, oy + 8, ox + 6, oy + 23), fill=1)
+    d.line((ox + 12, oy + 8, ox + 18, oy + 23), fill=1)
+    d.line((ox + 9, oy + 16, ox + 15, oy + 16), fill=1)
+    d.ellipse((ox + 10, oy + 5, ox + 14, oy + 9), fill=1)
+    for r in (6, 10):
+        box = (ox + 12 - r, oy + 7 - r, ox + 12 + r, oy + 7 + r)
+        d.arc(box, 145, 215, fill=1)
+        d.arc(box, 325, 35, fill=1)
+
+
+def icon_headset(d, ox, oy):
+    d.arc((ox + 3, oy + 1, ox + 21, oy + 21), 180, 360, fill=1, width=2)
+    d.rectangle((ox + 2, oy + 10, ox + 6, oy + 18), fill=1)
+    d.rectangle((ox + 18, oy + 10, ox + 22, oy + 18), fill=1)
+    d.line((ox + 20, oy + 19, ox + 17, oy + 21), fill=1)            # mic boom
+    d.rectangle((ox + 11, oy + 20, ox + 16, oy + 22), fill=1)
+
+
+def icon_yard(d, ox, oy):
+    d.rectangle((ox + 1, oy + 4, ox + 22, oy + 16), outline=1)      # boxcar
+    d.rectangle((ox + 8, oy + 7, ox + 15, oy + 16), outline=1)      # door
+    for x in (3, 8, 13, 18):
+        d.ellipse((ox + x, oy + 17, ox + x + 3, oy + 20), fill=1)
+    d.line((ox, oy + 22, ox + 23, oy + 22), fill=1)
+
+
 ICONS = dict(plane=icon_plane, tower=icon_tower, atis=icon_atis,
-             train=icon_train, weather=icon_weather)
+             train=icon_train, weather=icon_weather, radar=icon_radar,
+             landing=icon_landing, arch=icon_arch, takeoff=icon_takeoff,
+             speaker=icon_speaker, antenna=icon_antenna,
+             headset=icon_headset, yard=icon_yard)
 
 
 # ----------------------------------------------------------------------------
@@ -145,12 +236,28 @@ def new_canvas():
     return img, ImageDraw.Draw(img)
 
 
-def draw_header(d, st):
-    ICONS[st["icon"]](d, 2, 3)
-    d.text((32, -1), st["mhz"], font=FONT_BIG, fill=1)
-    x = 32 + d.textlength(st["mhz"], font=FONT_BIG) + 2
+def fit_font(d, text, max_w):
+    """Largest font that keeps a long station name on the screen."""
+    for font in (FONT_MED, FONT_NAME_10, FONT_SMALL):
+        if d.textlength(text, font=font) <= max_w:
+            return font
+    return FONT_SMALL
+
+
+def draw_header(d, st, pos, count):
+    mhz, name, _mode, icon = st
+    ICONS[icon](d, 2, 3)
+    d.text((32, -1), mhz, font=FONT_BIG, fill=1)
+    x = 32 + d.textlength(mhz, font=FONT_BIG) + 2
     d.text((x, 6), "MHz", font=FONT_SMALL, fill=1)
-    d.text((32, 17), st["name"], font=FONT_MED, fill=1)
+    d.text((31, 17), name, font=fit_font(d, name, W - 31), fill=1)
+    if count > 1:                       # dots on the right: which station of how many
+        for i in range(count):
+            y = 2 + i * 5
+            if i == pos:
+                d.rectangle((125, y, 127, y + 2), fill=1)
+            else:
+                d.point((126, y + 1), fill=1)
     d.line((0, 31, W - 1, 31), fill=1)
 
 
@@ -166,9 +273,10 @@ def draw_bars(d, levels, peaks):
             d.line((x, BAR_BASE - ph, x + 2, BAR_BASE - ph), fill=1)
 
 
-def render_station(st, levels, peaks, tuning=False):
+def render_station(btn, pos, levels, peaks, tuning=False):
     img, d = new_canvas()
-    draw_header(d, st)
+    stations = BUTTONS[btn]["stations"]
+    draw_header(d, stations[pos], pos, len(stations))
     if tuning:
         d.text((34, 42), "Tuning...", font=FONT_MED, fill=1)
     else:
@@ -180,11 +288,22 @@ def render_idle():
     img, d = new_canvas()
     d.text((20, -1), "SDR1 RADIO", font=FONT_BIG, fill=1)
     d.text((26, 18), "Press a button", font=FONT_MED, fill=1)
-    n = len(STATIONS)
+    n = len(BUTTONS)
     gap = (W - n * 24) // (n + 1)
-    for i, st in enumerate(STATIONS):
-        ICONS[st["icon"]](d, gap + i * (24 + gap), 38)
+    for i, b in enumerate(BUTTONS):
+        ICONS[b["idle"]](d, gap + i * (24 + gap), 38)
     return img
+
+
+def draw_volume(img, percent):
+    """Cover the bottom half with a volume bar; the header stays visible."""
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 32, W - 1, H - 1), fill=0)
+    label = "VOLUME ?" if percent is None else f"VOLUME {percent}%"
+    d.text(((W - d.textlength(label, font=FONT_MED)) / 2, 34), label, font=FONT_MED, fill=1)
+    d.rectangle((8, 50, 119, 61), outline=1)
+    if percent:
+        d.rectangle((10, 52, 10 + round(percent * 107 / 100), 59), fill=1)
 
 
 def render_message(line1, line2=""):
@@ -230,9 +349,11 @@ class Radio:
         os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
         log = open(LOG_FILE, "ab")
 
-        rtl_cmd = [RTL_FM, "-f", st["mhz"] + "M", "-M", st["mode"],
+        mhz, _name, mode, _icon = st
+        rtl_mode = "fm" if mode == "nfm" else mode     # rtl_fm calls narrow FM "fm"
+        rtl_cmd = [RTL_FM, "-f", mhz + "M", "-M", rtl_mode,
                    "-s", str(SAMPLE_RATE), "-r", str(SAMPLE_RATE), "-l", str(SQUELCH)]
-        if st["mode"] == "fm":
+        if rtl_mode == "fm":
             rtl_cmd += ["-E", "deemp"]
         if GAIN is not None:
             rtl_cmd += ["-g", str(GAIN)]
@@ -247,6 +368,7 @@ class Radio:
         self.stop_evt.clear()
         self.aplay = subprocess.Popen(aplay_cmd, stdin=subprocess.PIPE, stderr=log)
         self.rtl = subprocess.Popen(rtl_cmd, stdout=subprocess.PIPE, stderr=log)
+        log.close()                  # the child processes keep their own handle
         self.running = True
         self.thread = threading.Thread(target=self._pump, daemon=True)
         self.thread.start()
@@ -288,19 +410,32 @@ class Radio:
 # VOLUME (ALSA mixer on the USB audio adapter)
 # ----------------------------------------------------------------------------
 def change_volume(sign):
-    """sign is "+" or "-". Never raises, so a mixer problem can't crash the radio."""
-    cmd = ["amixer", "-q"]
+    """sign is "+" or "-". Returns the new volume percent, or None if unknown.
+    Never raises, so a mixer problem can't crash the radio."""
+    cmd = ["amixer"]
     if MIXER_CARD is not None:
         cmd += ["-c", str(MIXER_CARD)]
     cmd += ["sset", MIXER_CONTROL, f"{VOL_STEP}%{sign}"]
     try:
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+        r = subprocess.run(cmd, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=2)
         if r.returncode != 0:
             print("Volume change failed:", r.stderr.decode(errors="ignore").strip(),
                   file=sys.stderr)
+            return None
+        found = re.search(r"\[(\d+)%\]", r.stdout.decode(errors="ignore"))
+        return int(found.group(1)) if found else None
     except (OSError, subprocess.SubprocessError) as e:
         print("Volume change failed:", e, file=sys.stderr)
+        return None
+
+
+def next_selection(current, btn):
+    """current is (button, station) or None. Returns the new one, None = silence."""
+    if current is None or current[0] != btn:
+        return (btn, 0)
+    pos = current[1] + 1
+    return (btn, pos) if pos < len(BUTTONS[btn]["stations"]) else None
 
 
 # ----------------------------------------------------------------------------
@@ -317,8 +452,8 @@ def main():
     presses = queue.Queue()
 
     buttons = []
-    for idx, st in enumerate(STATIONS):
-        b = Button(st["pin"], pull_up=True, bounce_time=0.05)
+    for idx, cfg in enumerate(BUTTONS):
+        b = Button(cfg["pin"], pull_up=True, bounce_time=0.05)
         b.when_pressed = lambda i=idx: presses.put(i)
         buttons.append(b)
 
@@ -328,10 +463,16 @@ def main():
                     hold_time=0.3, hold_repeat=True)
     vol_down = Button(VOL_DOWN_PIN, pull_up=True, bounce_time=0.05,
                       hold_time=0.3, hold_repeat=True)
-    vol_up.when_pressed = lambda: change_volume("+")
-    vol_up.when_held = lambda: change_volume("+")
-    vol_down.when_pressed = lambda: change_volume("-")
-    vol_down.when_held = lambda: change_volume("-")
+    vol = {"percent": None, "until": 0.0}     # shared with the main loop
+
+    def on_volume(sign):
+        vol["percent"] = change_volume(sign)
+        vol["until"] = time.monotonic() + VOL_SHOW_SECS
+
+    vol_up.when_pressed = lambda: on_volume("+")
+    vol_up.when_held = lambda: on_volume("+")
+    vol_down.when_pressed = lambda: on_volume("-")
+    vol_down.when_held = lambda: on_volume("-")
     buttons += [vol_up, vol_down]      # keep references so they aren't garbage collected
     # ---- end volume buttons ----
 
@@ -342,10 +483,16 @@ def main():
 
     signal.signal(signal.SIGTERM, shutdown)
 
-    current = None          # index of station playing, or None
+    def show(img):
+        if time.monotonic() < vol["until"]:
+            draw_volume(img, vol["percent"])
+        device.display(img)
+
+    current = None          # (button, station) playing, or None
     levels = np.zeros(NBARS, dtype=np.float32)
     peaks = np.zeros(NBARS, dtype=np.float32)
     error_until = 0.0
+    error_text = ("", "")
     frame = 1.0 / FPS
 
     device.display(render_idle())
@@ -353,50 +500,52 @@ def main():
         while True:
             t0 = time.time()
 
-            # --- handle button presses (use only the most recent one) ---
-            idx = None
+            # --- handle button presses (count every one, then tune once) ---
+            target = current
             while True:
                 try:
-                    idx = presses.get_nowait()
+                    target = next_selection(target, presses.get_nowait())
                 except queue.Empty:
                     break
-            if idx is not None:
-                if idx == current:
+            if target != current:
+                levels[:] = 0
+                peaks[:] = 0
+                error_until = 0.0
+                current = target
+                if current is None:
                     radio.stop()
-                    current = None
-                    levels[:] = 0
-                    peaks[:] = 0
                 else:
+                    btn, pos = current
+                    # show the new name right away, before the radio restarts
+                    show(render_station(btn, pos, levels, peaks, tuning=True))
                     try:
-                        radio.start(STATIONS[idx])
-                        current = idx
-                        levels[:] = 0
-                        peaks[:] = 0
+                        radio.start(BUTTONS[btn]["stations"][pos])
                     except OSError as e:
                         radio.stop()
                         current = None
                         error_until = time.time() + 4
-                        device.display(render_message("Start failed", str(e)[:24]))
+                        error_text = ("Start failed", str(e)[:24])
 
             # --- draw ---
-            if current is None:
-                if time.time() >= error_until:
-                    device.display(render_idle())
-            elif not radio.running:
+            if current is not None and not radio.running:
                 # rtl_fm died on us
                 radio.stop()
                 current = None
                 error_until = time.time() + 5
-                device.display(render_message("SDR error", "see rtl_fm.log"))
+                error_text = ("SDR error", "see rtl_fm.log")
+
+            if current is None:
+                if time.time() < error_until:
+                    show(render_message(*error_text))
+                else:
+                    show(render_idle())
             else:
                 chunk = radio.last_chunk
-                if chunk is None:
-                    device.display(render_station(STATIONS[current], levels, peaks, tuning=True))
-                else:
+                if chunk is not None:
                     new = chunk_to_levels(chunk)
                     levels = np.where(new > levels, new, levels * 0.75 + new * 0.25)
                     peaks = np.maximum(peaks - 0.04, levels)
-                    device.display(render_station(STATIONS[current], levels, peaks))
+                show(render_station(*current, levels, peaks, tuning=chunk is None))
 
             time.sleep(max(0.0, frame - (time.time() - t0)))
     except KeyboardInterrupt:
